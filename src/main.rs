@@ -10091,6 +10091,13 @@ extern crate vyges_tcmalloc_lib;
 
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    run(&args)
+}
+
+/// The command line without the process: `args` as they follow the program name. A caller that
+/// links this crate (feature `suite`) runs `global-connect` then `generate` in one process with
+/// it; nothing here exits the process, and the log sink below may be set again.
+pub fn run(args: &[String]) -> ExitCode {
     // ⛔ Before any database exists: libodb then logs to the events trail (stderr) only, and
     // stdout carries nothing but the report a caller parses.
     vyges_opendb::init_events_logging();

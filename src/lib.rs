@@ -210,3 +210,5 @@ pub mod cli_main;
 // (E0603), not only the suite's release build that links every engine.
 #[cfg(feature = "suite")]
 const _: fn() -> std::process::ExitCode = cli_main::main;
+#[cfg(feature = "suite")]
+const _: fn(&[String]) -> std::process::ExitCode = cli_main::run;
