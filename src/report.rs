@@ -51,6 +51,12 @@ pub fn inserting_grid(grid: &str, instance: &str) -> Line {
     (false, 1, format!("Inserting grid: {name}"))
 }
 
+/// PDN-0227: a stacked via ripped whole because one of its vias failed its recheck. The point is
+/// the failing level's placement, in microns; the layers are the stack's two ends.
+pub fn stack_removed(bottom: &str, top: &str, at_um: (f64, f64), net: &str) -> Line {
+    (true, 227, format!("Removing between {bottom} and {top} at ({:.4} um, {:.4} um) for {net}", at_um.0, at_um.1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +78,9 @@ mod tests {
         assert!(macro_grid("sram", &[sel("u3", false, false)]).is_empty());
         assert_eq!(inserting_grid("macro", "u1").2, "Inserting grid: macro - u1");
         assert_eq!(inserting_grid("stdcell", "").2, "Inserting grid: stdcell");
+        assert_eq!(
+            stack_removed("M2", "M5", (13.26, 1.08), "VSS"),
+            (true, 227, "Removing between M2 and M5 at (13.2600 um, 1.0800 um) for VSS".to_string())
+        );
     }
 }

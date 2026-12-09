@@ -773,6 +773,71 @@ pub fn passes_min_cuts(
         && check_min_cuts(top_rules, class, widths.1, total_cuts, false)
 }
 
+/// **E8c** — what `ViaGenerator::recheckConstraints` needs of a built via, kept with it.
+///
+/// A stack rechecks each via against the merged metal it leaves on a shared layer, using the
+/// GENERATOR that built the via — so its rules, cut class, cut count and the merged widths it
+/// was built against travel with the via, cached stack included.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recheck {
+    pub bottom_rules: Vec<MinCutRule>,
+    pub top_rules: Vec<MinCutRule>,
+    /// `cut_class_key` form, `None` for a cut in no class.
+    pub class: Option<String>,
+    /// `getTotalCuts()` of the built via.
+    pub total_cuts: i32,
+    /// The lower and upper constraint's shared (merged) layer width at build time.
+    pub shared: (Option<i32>, Option<i32>),
+    pub split: bool,
+}
+
+impl Recheck {
+    /// **E8c** — `recheckConstraints(rect, bottom, check_enclosure = false)`.
+    ///
+    /// 🔑 **One face only.** The face's rect is replaced by `merged`, the via must still have a
+    /// cut (`checkConstraints(true, false, false)`), and then ONLY that face's minimum-cut rules
+    /// are asked (`checkMinCuts(layer, width)`), at the merged rect's smaller side widened by the
+    /// face's shared width (none for a split array). The other face is not looked at.
+    pub fn passes(&self, merged: crate::Rect, bottom: bool) -> bool {
+        if self.total_cuts <= 0 {
+            return false;
+        }
+        let own = (merged.2 - merged.0).min(merged.3 - merged.1);
+        let shared = if bottom { self.shared.0 } else { self.shared.1 };
+        let width = match shared {
+            Some(w) if !self.split => own.max(w),
+            _ => own,
+        };
+        let rules = if bottom { &self.bottom_rules } else { &self.top_rules };
+        check_min_cuts(rules, self.class.as_deref(), width, self.total_cuts, bottom)
+    }
+}
+
+/// **E8d** — the rects a stack rechecks on the layer two of its vias share.
+///
+/// `total_shape = patch_shapes + combine_layer`, split into its connected polygons, each taken
+/// as its ENCLOSING rect: the previous via's top metal, this via's bottom metal and the patches
+/// written between them, merged where they touch.
+pub fn merged_layer_rects(
+    previous_top: &[crate::Rect],
+    current_bottom: &[crate::Rect],
+    patches: &[crate::Rect],
+) -> Vec<crate::Rect> {
+    let all: Vec<crate::Rect> = previous_top
+        .iter()
+        .chain(current_bottom)
+        .chain(patches)
+        .copied()
+        .collect();
+    connected_groups(&all)
+        .into_iter()
+        .filter_map(|g| {
+            g.into_iter()
+                .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+        })
+        .collect()
+}
+
 /// **E25** — `checkMinEnclosure`: does the enclosure the via was BUILT with satisfy a rule?
 ///
 /// 🔑 **Any one rule is enough, and no rules at all is a pass.**
@@ -2429,6 +2494,42 @@ mod tests {
         assert!(passes_min_cuts(&[], top, None, (120, 288), 8));
         // the same rule on the BOTTOM face (the layer is below this via) does not apply
         assert!(passes_min_cuts(top, &[], None, (288, 120), 2));
+    }
+
+    /// `recheckConstraints(rect, bottom = true)`: the face is judged on the MERGED rect's smaller
+    /// side (or the build-time shared width if wider), against that face's rules only. Witness
+    /// case: asap7_taper_mincut, where a 2-cut M4->M5 via built on a 46-wide pad is rechecked on
+    /// a 66-wide merged M4 patch and a `MINIMUMCUT 3 WIDTH 0.050 FROMABOVE` rule rips the stack.
+    #[test]
+    fn a_recheck_judges_one_face_on_the_merged_metal() {
+        let rc = Recheck {
+            bottom_rules: vec![MinCutRule { width: 50, cuts: 3, above: false, below: true, cut_class: None }],
+            top_rules: vec![],
+            class: None,
+            total_cuts: 2,
+            shared: (Some(46), None),
+            split: false,
+        };
+        // built on 46: the rule (50 < width) does not apply
+        assert!(rc.passes((0, 0, 120, 46), true));
+        // merged metal 66 wide: 3 cuts wanted, 2 built
+        assert!(!rc.passes((0, 0, 120, 66), true));
+        // the same rect asked of the TOP face has no rule there
+        assert!(rc.passes((0, 0, 120, 66), false));
+        // a narrow rect is widened by the shared width it was built against, not narrowed
+        assert!(!Recheck { shared: (Some(60), None), ..rc.clone() }.passes((0, 0, 120, 30), true));
+        // ... except for a split array, which has no merged shape
+        assert!(Recheck { shared: (Some(60), None), split: true, ..rc.clone() }.passes((0, 0, 120, 30), true));
+        // no cut at all fails before any rule is read
+        assert!(!Recheck { total_cuts: 0, bottom_rules: vec![], ..rc }.passes((0, 0, 120, 46), true));
+    }
+
+    /// `total_shape.get_polygons()` then `getEnclosingRect` per polygon: touching metal is one
+    /// piece, separate metal is judged separately.
+    #[test]
+    fn merged_metal_is_judged_per_connected_piece() {
+        let got = merged_layer_rects(&[(0, 0, 10, 4)], &[(3, 0, 7, 10)], &[(20, 0, 30, 4)]);
+        assert_eq!(got, vec![(0, 0, 10, 10), (20, 0, 30, 4)]);
     }
 
     /// `isCutClass`: a class is compared only when the rule AND the via both carry one.

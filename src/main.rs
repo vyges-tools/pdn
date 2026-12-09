@@ -6564,6 +6564,8 @@ fn generate(args: &[String]) -> ExitCode {
                 array: Option<vyges_pdn::viagen::ArrayFit>,
                 bot_enc: (i32, i32),
                 top_enc: (i32, i32),
+                /// The generator's side of `recheckConstraints` (E8c).
+                recheck: vyges_pdn::viagen::Recheck,
             },
             Tech {
                 name: String,
@@ -6579,6 +6581,8 @@ fn generate(args: &[String]) -> ExitCode {
                 is_array: bool,
                 /// The level's area, relative to the level's placement point.
                 area_rel: Rect,
+                /// The generator's side of `recheckConstraints` (E8c).
+                recheck: vyges_pdn::viagen::Recheck,
             },
         }
         #[allow(clippy::type_complexity)]
@@ -7112,6 +7116,8 @@ fn generate(args: &[String]) -> ExitCode {
             let mut merged_widths: Vec<Option<i32>> = vec![None; stack.len()];
             let mut previous_top: Option<(String, Vec<Rect>, bool)> = None;
             let mut stack_failed = false;
+            // Where a via of the stack failed its recheck (PDN-0227): the level's placement point.
+            let mut recheck_failed: Option<(i32, i32)> = None;
             for (level, pair) in stack.windows(2).enumerate() {
                 let (lo, hi) = (pair[0].as_str(), pair[1].as_str());
                 // An explicit `--cut-<lower>-<upper>` overrides; otherwise the technology decides.
@@ -8465,6 +8471,23 @@ fn generate(args: &[String]) -> ExitCode {
                         origin,
                         is_array,
                         area_rel: rel(area),
+                        recheck: vyges_pdn::viagen::Recheck {
+                            bottom_rules: min_cut_rules_of(&db, lo).to_vec(),
+                            top_rules: min_cut_rules_of(&db, hi).to_vec(),
+                            class: vyges_pdn::viagen::cut_class(
+                                &cut_classes_of(&db, &g.cut_layer),
+                                (g.first_cut.2 - g.first_cut.0, g.first_cut.3 - g.first_cut.1),
+                            )
+                            .map(|c| cut_class_key(&g.cut_layer, &c.name)),
+                            // `TechViaGenerator::getTotalCuts`: the array times the via's own cuts.
+                            total_cuts: if split.is_some() {
+                                spots_in(area).len() as i32
+                            } else {
+                                rows * columns
+                            } * g.cut_centres.len() as i32,
+                            shared: (shared_widths[level], shared_widths[level + 1]),
+                            split: split.is_some(),
+                        },
                     });
                 }
 
@@ -8482,6 +8505,23 @@ fn generate(args: &[String]) -> ExitCode {
                     array: best.array,
                     bot_enc: best.bot_enc,
                     top_enc: best.top_enc,
+                    recheck: vyges_pdn::viagen::Recheck {
+                        bottom_rules: mc_lo.to_vec(),
+                        top_rules: mc_hi.to_vec(),
+                        class: vyges_pdn::viagen::cut_class(&cut_classes_of(&db, cut_layer), best.cut)
+                            .map(|c| cut_class_key(cut_layer, &c.name)),
+                        // `getTotalCuts()` = `getRows() * getColumns()`, each counting every array
+                        // group and the leftover one; a split array counts its positions.
+                        total_cuts: match (&best.array, split.is_some()) {
+                            (_, true) => spots_in(best.area).len() as i32,
+                            (Some(f), false) => {
+                                (f.groups.0 * f.core.0 + f.end.0) * (f.groups.1 * f.core.1 + f.end.1)
+                            }
+                            (None, false) => best.rows * best.columns,
+                        },
+                        shared: (shared_widths[level], shared_widths[level + 1]),
+                        split: split.is_some(),
+                    },
                 })
                 }};
                 // ════ PLACE — every crossing (`via->generate(block, wire, type, x, y, ongrid)`) ════
@@ -8497,7 +8537,7 @@ fn generate(args: &[String]) -> ExitCode {
                     stack_failed = true;
                     break;
                 };
-                let (rule, cut, pitch, area, rows, columns, array, bot_enc, top_enc) = match built {
+                let (rule, cut, pitch, area, rows, columns, array, bot_enc, top_enc, recheck) = match built {
                     BuiltLevel::Tech {
                         name,
                         cut_layer: tech_cut,
@@ -8511,6 +8551,7 @@ fn generate(args: &[String]) -> ExitCode {
                         origin,
                         is_array,
                         area_rel,
+                        recheck,
                     } => {
                     let area = abs(area_rel);
                     let spots = spots_in(area);
@@ -8643,14 +8684,28 @@ fn generate(args: &[String]) -> ExitCode {
                     if let Some((shared, prev_tops, prev_array)) = previous_top.take() {
                         if shared == lo && prev_tops.len() == spots.len() {
                             for (k, spot) in spots.iter().enumerate() {
-                                for patch in vyges_pdn::viagen::intermediate_patches(
+                                let patches = vyges_pdn::viagen::intermediate_patches(
                                     &[prev_tops[k]],
                                     &[metal_at(*spot, bot)],
                                     prev_array || needs_patch,
                                     min_area(&db, lo),
                                     dir_of(lo),
                                     grid_mfg,
-                                ) {
+                                );
+                                // E8c/E8d — see the same recheck on the generate path below.
+                                if !measuring
+                                    && !patches.is_empty()
+                                    && vyges_pdn::viagen::merged_layer_rects(
+                                        &[prev_tops[k]],
+                                        &[metal_at(*spot, bot)],
+                                        &patches,
+                                    )
+                                    .iter()
+                                    .any(|r| !recheck.passes(*r, true))
+                                {
+                                    recheck_failed.get_or_insert(place_at);
+                                }
+                                for patch in patches {
                                     drcfill.push((
                                         v.net.clone(),
                                         lo.to_string(),
@@ -8671,8 +8726,8 @@ fn generate(args: &[String]) -> ExitCode {
                     ));
                     continue;
                     }
-                    BuiltLevel::Gen { rule, cut, pitch, area_rel, rows, columns, array, bot_enc, top_enc } => {
-                        (rule, cut, pitch, abs(area_rel), rows, columns, array, bot_enc, top_enc)
+                    BuiltLevel::Gen { rule, cut, pitch, area_rel, rows, columns, array, bot_enc, top_enc, recheck } => {
+                        (rule, cut, pitch, abs(area_rel), rows, columns, array, bot_enc, top_enc, recheck)
                     }
                 };
                 // The array the winner's own area lays out, which is not the level's.
@@ -8838,14 +8893,33 @@ fn generate(args: &[String]) -> ExitCode {
                         // boxes first the leftover is empty by construction, and an array —
                         // whose groups leave real gaps — writes no patch at all.
                         {
-                            for patch in vyges_pdn::viagen::intermediate_patches(
+                            let patches = vyges_pdn::viagen::intermediate_patches(
                                 &prev_tops,
                                 &bots,
                                 prev_array || needs_patch,
                                 min_area(&db, lo),
                                 dir_of(lo),
                                 grid_mfg,
-                            ) {
+                            );
+                            // ⛔ **E8c/E8d — a stack is RECHECKED where it leaves a patch.**
+                            // `DbGenerateStackedVia::generate`: once patches are needed on a
+                            // shared layer, every connected piece of the merged metal (the two
+                            // pads plus the patches) is handed to THIS via's generator as its
+                            // bottom rect, and its minimum-cut rules asked at that width. One
+                            // failure destroys every box the stack has placed so far and the
+                            // crossing is a failed via (PDN-0227, `FailedViaReason::kRecheck`).
+                            // ⚠️ Placement time only — a measuring pass builds no stack.
+                            if !measuring
+                                && !patches.is_empty()
+                                && vyges_pdn::viagen::merged_layer_rects(&prev_tops, &bots, &patches)
+                                    .iter()
+                                    .any(|r| !recheck.passes(*r, true))
+                            {
+                                // ⚠️ Not a `break`: the levels above must still be BUILT, so the
+                                // stack is cached whole. What they place is cut back below.
+                                recheck_failed.get_or_insert(place_at);
+                            }
+                            for patch in patches {
                                 drcfill.push((
                                     v.net.clone(),
                                     lo.to_string(),
@@ -8862,6 +8936,25 @@ fn generate(args: &[String]) -> ExitCode {
                 previous_top = Some((hi.to_string(), tops, needs_patch));
             }
 
+            // 🔑 **A failed recheck rips the WHOLE stack, and only this crossing's.** The stack
+            // stays cached — the rip-up is `generate`'s, so the next crossing of the same size
+            // places it again and rechecks again — and nothing is grown by its metal.
+            // A level that could not be BUILT failed the stack before anything was placed.
+            if let Some(at) = recheck_failed.filter(|_| !stack_failed) {
+                placements.truncate(restore.0);
+                via_faces.truncate(restore.1);
+                drcfill.truncate(restore.2);
+                via_ok.truncate(restore.3);
+                written = restore.4;
+                let um = |d: i32| f64::from(d) / f64::from(db.tech_get_db_units_per_micron());
+                log_line(vyges_pdn::report::stack_removed(
+                    &stack[0],
+                    &stack[stack.len() - 1],
+                    (um(at.0), um(at.1)),
+                    &v.net,
+                ));
+                break;
+            }
             if stack_failed {
                 placements.truncate(restore.0);
                 via_faces.truncate(restore.1);
