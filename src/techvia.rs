@@ -24,6 +24,8 @@ pub struct TechVia {
     pub cut_layer: String,
     /// One cut, which is what a whole array is built from.
     pub single_cut: Rect,
+    /// The FIRST cut box: `TechViaGenerator` sets its cut (and so its cut CLASS) from it.
+    pub first_cut: Rect,
     /// Every cut merged — the extent an enclosure is measured against.
     pub cut_extent: Rect,
     /// The centre of each cut, in the order the boxes were given.
@@ -53,6 +55,7 @@ pub fn geometry(
 ) -> Option<TechVia> {
     let mut cut_layer = String::new();
     let mut single_cut = None;
+    let mut first_cut = None;
     let mut cut_extent: Option<Rect> = None;
     let mut cut_centres = Vec::new();
     let mut bottom_metal: Option<Rect> = None;
@@ -62,6 +65,7 @@ pub fn geometry(
         if is_cut(layer) {
             cut_layer = layer.clone();
             single_cut = Some(*rect);
+            first_cut.get_or_insert(*rect);
             cut_extent = Some(match cut_extent {
                 Some(e) => merge(e, *rect),
                 None => *rect,
@@ -83,6 +87,7 @@ pub fn geometry(
     Some(TechVia {
         cut_layer,
         single_cut: single_cut?,
+        first_cut: first_cut?,
         cut_extent: cut_extent?,
         cut_centres,
         bottom_metal: bottom_metal?,

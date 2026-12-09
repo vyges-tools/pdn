@@ -6735,6 +6735,17 @@ fn generate(args: &[String]) -> ExitCode {
                 .or_insert_with(|| via_cut_classes(db, cut_layer))
                 .clone()
         };
+        // `TechLayer::getMinCutRules`, per routing layer — read once, asked for every candidate.
+        let min_cut_memo: std::cell::RefCell<
+            std::collections::HashMap<String, std::rc::Rc<Vec<vyges_pdn::viagen::MinCutRule>>>,
+        > = Default::default();
+        let min_cut_rules_of = |db: &Db, layer: &str| {
+            min_cut_memo
+                .borrow_mut()
+                .entry(layer.to_string())
+                .or_insert_with(|| std::rc::Rc::new(min_cut_rules(db, layer)))
+                .clone()
+        };
         let via_loop_start = std::time::Instant::now();
         // ⛔ **`emitted` by net, layer and position** for the per-via lookups below: each scanned
         // every shape for every via (vias x shapes), ~2 minutes on a 1.5 M-instance block. Hits are
@@ -7380,6 +7391,8 @@ fn generate(args: &[String]) -> ExitCode {
                 // size, so the first one's constraints are the ones that count. See the cache.
                 let bot_c = if at_bottom_end { ends.0 } else { Default::default() };
                 let top_c = if at_top_end { ends.1 } else { Default::default() };
+                // The two faces' minimum-cut rules (`checkMinCuts`), the same for every candidate.
+                let (mc_lo, mc_hi) = (min_cut_rules_of(&db, lo), min_cut_rules_of(&db, hi));
 
                 // ── every lower candidate against every upper one ───────────────────────────
                 // 🔑 **`makeSingleLayerVia` crosses the two SETS.** A generator is made for each
@@ -7575,6 +7588,9 @@ fn generate(args: &[String]) -> ExitCode {
                         // `can_cache_`, this candidate generator's: cleared by the spare tail of
                         // EVERY `determineRowsAndColumns` its `build()` runs — each pair tried
                         // and the rebuild of the best — and never set back.
+                        // `isCutClass`'s side of the via: the class its cut falls in, if any.
+                        let mc_class = vyges_pdn::viagen::cut_class(&cut_classes_of(&db, cut_layer), cut)
+                            .map(|c| cut_class_key(cut_layer, &c.name));
                         let spare_seen = std::cell::Cell::new(false);
                         let Some(chosen) = vyges_pdn::viagen::best_enclosure_pair(
                             &bottoms,
@@ -7594,7 +7610,8 @@ fn generate(args: &[String]) -> ExitCode {
                             // oversized via, its metal overhangs the shape it lands on, and
                             // the shape grows to cover metal that is then ripped out.
                             //
-                            // ℹ️ Minimum-cut rules are the third gate and are not fed here.
+                            // 🔑 Minimum-cut rules are the second test, between the two: see
+                            // `viagen::min_cut_width` / `passes_min_cuts` below.
                             &|b: vyges_pdn::viagen::Enclosure,
                               t: vyges_pdn::viagen::Enclosure,
                               cuts: i32| {
@@ -7646,6 +7663,36 @@ fn generate(args: &[String]) -> ExitCode {
                                     vyges_pdn::viagen::snap_enclosure(built_b, grid_mfg);
                                 let built_t =
                                     vyges_pdn::viagen::snap_enclosure(built_t, grid_mfg);
+                                // 🔑 **`checkConstraints`' minimum-cut test** (E8a/E8b): each
+                                // face's width as `build()` measures it — an inner layer on the
+                                // pad just built, an end on its strap — against that layer's
+                                // rules, with the pair's own cut count. A pair that fails is not
+                                // buildable, whatever its enclosure.
+                                let mc_span = if split.is_some() { cut } else { span };
+                                let mc_w = (
+                                    vyges_pdn::viagen::min_cut_width(
+                                        !at_bottom_end, lower_rect, mc_span, built_b, shared_lo,
+                                        split.is_some(),
+                                    ),
+                                    vyges_pdn::viagen::min_cut_width(
+                                        !at_top_end, upper_rect, mc_span, built_t, shared_hi,
+                                        split.is_some(),
+                                    ),
+                                );
+                                let mc_ok = vyges_pdn::viagen::passes_min_cuts(
+                                    &mc_lo, &mc_hi, mc_class.as_deref(), mc_w, cuts,
+                                );
+                                if std::env::var_os("PDN_VIA_TRACE").is_some()
+                                    && !(mc_lo.is_empty() && mc_hi.is_empty())
+                                {
+                                    eprintln!(
+                                        "[mincut] {lo} (below true) width {} / {hi} (below false) width {} cuts {cuts} class {mc_class:?}: {mc_ok}",
+                                        mc_w.0, mc_w.1
+                                    );
+                                }
+                                if !mc_ok {
+                                    return false;
+                                }
                                 // 🔑 **A side the intersection cannot satisfy is re-checked
                                 // against the metal OUTSIDE it.** `determineRowsAndColumns` ends
                                 // by applying the spare enclosure to whichever side still fails,
@@ -8154,6 +8201,59 @@ fn generate(args: &[String]) -> ExitCode {
                         );
                         fires_b || fires_t
                     };
+                    // 🔑 **The same minimum-cut test as a generate via** — `TechViaGenerator` runs
+                    // the shared `build()`. Its count is `rows x columns x` the via's own cuts
+                    // (`TechViaGenerator::getTotalCuts`), its pad is measured on the merged cut
+                    // OUTLINE (`getCut()`), and its class comes from its FIRST cut box.
+                    let tech_min_cuts_ok = |b: vyges_pdn::viagen::Enclosure,
+                                            t: vyges_pdn::viagen::Enclosure,
+                                            cuts: i32| {
+                        let (mc_lo, mc_hi) = (min_cut_rules_of(&db, lo), min_cut_rules_of(&db, hi));
+                        if mc_lo.is_empty() && mc_hi.is_empty() {
+                            return true;
+                        }
+                        let (at_b, at_t) = (level == 0, level + 2 == stack.len());
+                        let (cols, rws) = if split.is_some() {
+                            (1, 1)
+                        } else {
+                            (
+                                vyges_pdn::viagen::cuts_across(area.2 - area.0, cut.0, b.x, t.x, pitch.0, max_columns).max(1),
+                                vyges_pdn::viagen::cuts_across(area.3 - area.1, cut.1, b.y, t.y, pitch.1, max_rows).max(1),
+                            )
+                        };
+                        let span = ((cols - 1) * pitch.0 + cut.0, (rws - 1) * pitch.1 + cut.1);
+                        let overlap = vyges_pdn::viagen::overlap_enclosure((area.2 - area.0, area.3 - area.1), span);
+                        let c_b = if at_b { ends.0 } else { Default::default() };
+                        let c_t = if at_t { ends.1 } else { Default::default() };
+                        let built_b = vyges_pdn::viagen::snap_enclosure(
+                            vyges_pdn::viagen::built_enclosure(!at_b, b, overlap, c_b),
+                            grid_mfg,
+                        );
+                        let built_t = vyges_pdn::viagen::snap_enclosure(
+                            vyges_pdn::viagen::built_enclosure(!at_t, t, overlap, c_t),
+                            grid_mfg,
+                        );
+                        let first = (g.first_cut.2 - g.first_cut.0, g.first_cut.3 - g.first_cut.1);
+                        let class = vyges_pdn::viagen::cut_class(&cut_classes_of(&db, &g.cut_layer), first)
+                            .map(|c| cut_class_key(&g.cut_layer, &c.name));
+                        let w = (
+                            vyges_pdn::viagen::min_cut_width(
+                                !at_b, rects[level], span, built_b, shared_widths[level], split.is_some(),
+                            ),
+                            vyges_pdn::viagen::min_cut_width(
+                                !at_t, rects[level + 1], span, built_t, shared_widths[level + 1], split.is_some(),
+                            ),
+                        );
+                        let total = cuts * g.cut_centres.len() as i32;
+                        let ok = vyges_pdn::viagen::passes_min_cuts(&mc_lo, &mc_hi, class.as_deref(), w, total);
+                        if std::env::var_os("PDN_VIA_TRACE").is_some() {
+                            eprintln!(
+                                "[mincut] TECH {lo} (below true) width {} / {hi} (below false) width {} cuts {total} class {class:?}: {ok}",
+                                w.0, w.1
+                            );
+                        }
+                        ok
+                    };
                     let Some(chosen) = vyges_pdn::viagen::best_enclosure_pair(
                         &bottoms,
                         &tops,
@@ -8164,7 +8264,7 @@ fn generate(args: &[String]) -> ExitCode {
                             if tried_spare(b, t) {
                                 spare_seen.set(true);
                             }
-                            cuts > 0
+                            cuts > 0 && tech_min_cuts_ok(b, t, cuts)
                         },
                     ) else {
                         break 'build None; // nothing buildable at this level

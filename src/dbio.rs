@@ -280,7 +280,6 @@ pub(crate) fn layer_number(layers: &[(String, i32, i32, bool)], name: &str) -> i
 
 /// The key a cut class is matched by: the class NAME on its CUT LAYER. A class name may be
 /// declared on the cut layers both below and above a metal, and the two are different classes.
-#[allow(dead_code)] // read by the minimum-cut gate, which is not wired yet (see min_cut_rules)
 pub(crate) fn cut_class_key(cut_layer: &str, class: &str) -> String {
     format!("{cut_layer}/{class}")
 }
@@ -293,9 +292,7 @@ pub(crate) fn cut_class_key(cut_layer: &str, class: &str) -> String {
 /// classless rule; one with classes gives a rule per class for each adjacent cut layer that
 /// declares the class (the lower one unless FROMABOVE, the upper one unless FROMBELOW, lower first).
 ///
-/// ⛔ **Not consulted yet.** The reference rejects a candidate via in `build()` and rechecks a
-/// stacked via's merged metal (PDN-0227) with these rules; neither gate is wired here.
-#[allow(dead_code)]
+/// Asked by `build()`'s candidate gate on both via paths (`viagen::passes_min_cuts`).
 pub(crate) fn min_cut_rules(db: &Db, layer: &str) -> Vec<vyges_pdn::viagen::MinCutRule> {
     use vyges_pdn::viagen::MinCutRule;
     let mut rules = Vec::new();

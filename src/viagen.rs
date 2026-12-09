@@ -726,6 +726,53 @@ pub fn check_min_cuts(
         .any(|r| r.cuts <= total_cuts)
 }
 
+/// **E8a** — the width `checkMinCuts` reads for one side of a via, as `build()` asks it.
+///
+/// 🔑 **An inner layer of a stack is measured on the via's OWN metal, an end on the shape.**
+/// `build()` swaps an internal layer's rect for `(0, 0, getGeneratorWidth, getGeneratorHeight)`
+/// before `checkConstraints`, so the stack's middle layers are judged on the pad the cuts and the
+/// built enclosure make (`cuts * cut + gaps + 2 * enclosure`, per axis); an end keeps the strap
+/// it lands on. Either way the SMALLER side is the width (`getRectSize(.., min = true, ..)`).
+///
+/// ⚠️ **Then the larger of that and the layer's merged width** (`getLowerWidth`), except for a
+/// split-cut array, whose separate islands have no merged shape (`getSharedLayerWidth`).
+///
+/// ⚠️ **A split array's pad is ONE cut wide**: its rows and columns are 1 and the copies are
+/// array groups, which `getGeneratorWidth` does not count unless the via is a cut ARRAY.
+pub fn min_cut_width(
+    internal: bool,
+    rect: crate::Rect,
+    span: (i32, i32),
+    enclosure: Enclosure,
+    shared: Option<i32>,
+    split: bool,
+) -> i32 {
+    let own = if internal {
+        (span.0 + 2 * enclosure.x).min(span.1 + 2 * enclosure.y)
+    } else {
+        (rect.2 - rect.0).min(rect.3 - rect.1)
+    };
+    match shared {
+        Some(w) if !split => own.max(w),
+        _ => own,
+    }
+}
+
+/// **E8b** — `ViaGenerator::checkMinCuts()`: both faces, each against its own layer's rules.
+///
+/// The bottom layer's rules are asked with `is_below = true`, the top layer's with `false`, and
+/// the via passes only if both do. `class` is the via's own cut class (`cut_class_key` form).
+pub fn passes_min_cuts(
+    bottom_rules: &[MinCutRule],
+    top_rules: &[MinCutRule],
+    class: Option<&str>,
+    widths: (i32, i32),
+    total_cuts: i32,
+) -> bool {
+    check_min_cuts(bottom_rules, class, widths.0, total_cuts, true)
+        && check_min_cuts(top_rules, class, widths.1, total_cuts, false)
+}
+
 /// **E25** — `checkMinEnclosure`: does the enclosure the via was BUILT with satisfy a rule?
 ///
 /// 🔑 **Any one rule is enough, and no rules at all is a pass.**
@@ -2350,6 +2397,38 @@ mod tests {
             !check_min_cuts(&[r], Some("VA"), 100, 1, true),
             "same class"
         );
+    }
+
+    /// `build()`: an inner layer of a stack is measured on the pad it is building (cut span plus
+    /// twice the enclosure, the smaller axis); an end on the strap it lands on. Both then take
+    /// the layer's merged width if that is larger — except a split-cut array.
+    #[test]
+    fn an_inner_layer_is_measured_on_its_pad_and_an_end_on_its_strap() {
+        let enc = Enclosure { x: 11, y: 5 };
+        let strap = (0, 0, 1000, 120);
+        // inner: min(58 + 22, 24 + 10) = 34, whatever the strap
+        assert_eq!(min_cut_width(true, strap, (58, 24), enc, None, false), 34);
+        // end: the strap's smaller side
+        assert_eq!(min_cut_width(false, strap, (58, 24), enc, None, false), 120);
+        // the merged width wins when larger, and only then
+        assert_eq!(min_cut_width(true, strap, (58, 24), enc, Some(46), false), 46);
+        assert_eq!(min_cut_width(true, strap, (58, 24), enc, Some(20), false), 34);
+        // a split array has no merged shape to widen it
+        assert_eq!(min_cut_width(true, strap, (58, 24), enc, Some(46), true), 34);
+    }
+
+    /// `checkMinCuts()`: the bottom face's rules are asked as `below`, the top's as `above`, and
+    /// BOTH must pass. Witness case: a FROMBELOW rule on the upper metal refuses a 2-cut
+    /// generate via over a wide strap and the level falls to the 8-cut technology via.
+    #[test]
+    fn both_faces_must_pass_each_on_its_own_side() {
+        let from_below = MinCutRule { width: 200, cuts: 3, above: true, below: false, cut_class: None };
+        let top = std::slice::from_ref(&from_below);
+        // the upper face of a via over a 288-wide strap: refused with 2 cuts, kept with 8
+        assert!(!passes_min_cuts(&[], top, None, (120, 288), 2));
+        assert!(passes_min_cuts(&[], top, None, (120, 288), 8));
+        // the same rule on the BOTTOM face (the layer is below this via) does not apply
+        assert!(passes_min_cuts(top, &[], None, (288, 120), 2));
     }
 
     /// `isCutClass`: a class is compared only when the rule AND the via both carry one.
