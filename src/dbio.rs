@@ -123,6 +123,16 @@ pub(crate) fn enclosure_candidates_with_swap(
                 continue;
             }
         }
+        // E11a (OpenROAD #12366): a rule that only holds with extra cuts or a neighbour is not a
+        // standalone via's rule.
+        if vyges_pdn::viagen::is_conditional_cut_enclosure_rule(
+            db.cutenclosurerule_is_extra_cut_valid(cut_layer, i),
+            db.cutenclosurerule_is_redundant_cut_valid(cut_layer, i),
+            db.cutenclosurerule_is_parallel_valid(cut_layer, i),
+            db.cutenclosurerule_is_concave_corners_valid(cut_layer, i),
+        ) {
+            continue;
+        }
         let (is_above, is_below) = (
             db.cutenclosurerule_is_above(cut_layer, i),
             db.cutenclosurerule_is_below(cut_layer, i),
@@ -1775,3 +1785,89 @@ pub(crate) fn area(db: &Db, core: bool) -> Rect {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vyges_pdn::viagen::Enclosure;
+
+    /// A two-metal technology whose cut layer carries one plain LEF58 enclosure of 0.01 um and
+    /// four CONDITIONAL ones of 0.05 um (upstream gtest
+    /// `ViaGeneratorSkipsConditionalCutEnclosureRules`, as a LEF).
+    const CONDITIONAL_LEF: &str = r#"VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+PROPERTYDEFINITIONS
+  LAYER LEF58_ENCLOSURE STRING ;
+END PROPERTYDEFINITIONS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M1
+LAYER V1
+  TYPE CUT ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+  PROPERTY LEF58_ENCLOSURE "
+    ENCLOSURE 0.01 0.01 ;
+    ENCLOSURE 0.05 0.05 EXTRACUT ;
+    ENCLOSURE 0.05 0.05 REDUNDANTCUT 0.1 ;
+    ENCLOSURE 0.05 0.05 PARALLEL 0.1 WITHIN 0.1 ;
+    ENCLOSURE 0.05 0.05 CONCAVECORNERS 2 ;
+  " ;
+END V1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M2
+END LIBRARY
+"#;
+
+    /// 🔑 E11a (OpenROAD #12366): conditional LEF58 cut-enclosure rules (EXTRACUT, REDUNDANTCUT,
+    /// PARALLEL, CONCAVECORNERS) need extra cuts or neighbouring wires and are ignored when a
+    /// power-grid via is sized on its own: only the plain 0.01 rule is a candidate, on both sides.
+    #[test]
+    fn conditional_cut_enclosure_rules_are_not_candidates() {
+        let dir = std::env::temp_dir().join(format!("vyges-pdn-e11a-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let lef = dir.join("conditional.lef");
+        std::fs::write(&lef, CONDITIONAL_LEF).expect("write lef");
+        let mut db = Db::new();
+        db.read_lef(&lef).expect("the LEF reads");
+        // The fixture is what it claims to be: all five rules parsed, four of them conditional.
+        assert_eq!(db.num_layer_get_tech_layer_cut_enclosure_rules("V1"), 5);
+        let conditional = (0..5)
+            .filter(|&i| {
+                vyges_pdn::viagen::is_conditional_cut_enclosure_rule(
+                    db.cutenclosurerule_is_extra_cut_valid("V1", i),
+                    db.cutenclosurerule_is_redundant_cut_valid("V1", i),
+                    db.cutenclosurerule_is_parallel_valid("V1", i),
+                    db.cutenclosurerule_is_concave_corners_valid("V1", i),
+                )
+            })
+            .count();
+        assert_eq!(conditional, 4);
+        for above in [true, false] {
+            let got = enclosure_candidates(
+                &db,
+                "V1",
+                (100, 100),
+                (0, 0, 2000, 2000),
+                Direction::Horizontal,
+                above,
+                None,
+                false,
+                None,
+            );
+            assert_eq!(got, vec![Enclosure { x: 10, y: 10 }], "above={above}");
+        }
+    }
+}

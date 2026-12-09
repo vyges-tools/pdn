@@ -880,6 +880,25 @@ pub fn rect_direction(rect: crate::Rect) -> Direction {
     }
 }
 
+/// **E11a** (OpenROAD #12366) — is this LEF58 cut-enclosure rule CONDITIONAL, so that a power-grid
+/// via sized on its own must not use it?
+///
+/// A rule qualified by EXTRACUT, REDUNDANTCUT, PARALLEL or CONCAVECORNERS states the enclosure
+/// required only when there is an extra cut, a redundant cut within a distance, a parallel
+/// neighbour wire, or concave corners. None of that context exists when the generator sizes one
+/// via, so the reference drops such a rule before bucketing by width, right after the cut-class
+/// test. It reads both the PARALLEL and the CONCAVECORNERS flag, because odb's LEF parser once
+/// recorded PARALLEL under the concave-corners flag (fixed upstream since; checking both is
+/// harmless either way).
+pub fn is_conditional_cut_enclosure_rule(
+    extra_cut: bool,
+    redundant_cut: bool,
+    parallel: bool,
+    concave_corners: bool,
+) -> bool {
+    extra_cut || redundant_cut || parallel || concave_corners
+}
+
 /// **E11** — the enclosure rules that govern a via of this width, on this side.
 ///
 /// ⚠️ **A rule declaring neither `above` nor `below` governs BOTH.** Reading the two flags as a
