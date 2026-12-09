@@ -278,6 +278,72 @@ pub(crate) fn layer_number(layers: &[(String, i32, i32, bool)], name: &str) -> i
         .unwrap_or(0)
 }
 
+/// The key a cut class is matched by: the class NAME on its CUT LAYER. A class name may be
+/// declared on the cut layers both below and above a metal, and the two are different classes.
+#[allow(dead_code)] // read by the minimum-cut gate, which is not wired yet (see min_cut_rules)
+pub(crate) fn cut_class_key(cut_layer: &str, class: &str) -> String {
+    format!("{cut_layer}/{class}")
+}
+
+/// **`TechLayer::getMinCutRules`** — the minimum-cut rules a ROUTING layer states.
+///
+/// The rule, paraphrased: LEF 5.4 `MINIMUMCUT` rules first, then LEF58 ones, in database order.
+/// LEF names the side a via comes FROM, the rule names the side of the via this layer is on, so
+/// FROMBELOW gives `above` and FROMABOVE gives `below`. A LEF58 rule with no CUTCLASS is one
+/// classless rule; one with classes gives a rule per class for each adjacent cut layer that
+/// declares the class (the lower one unless FROMABOVE, the upper one unless FROMBELOW, lower first).
+///
+/// ⛔ **Not consulted yet.** The reference rejects a candidate via in `build()` and rechecks a
+/// stacked via's merged metal (PDN-0227) with these rules; neither gate is wired here.
+#[allow(dead_code)]
+pub(crate) fn min_cut_rules(db: &Db, layer: &str) -> Vec<vyges_pdn::viagen::MinCutRule> {
+    use vyges_pdn::viagen::MinCutRule;
+    let mut rules = Vec::new();
+    for i in 0..db.num_layer_get_min_cut_rules(layer) {
+        rules.push(MinCutRule {
+            width: db.v54mincutrule_get_minimum_cuts_width(layer, i) as i32,
+            cuts: db.v54mincutrule_get_minimum_cuts_numcuts(layer, i) as i32,
+            above: db.v54mincutrule_is_below_only(layer, i),
+            below: db.v54mincutrule_is_above_only(layer, i),
+            cut_class: None,
+        });
+    }
+    let n58 = db.num_layer_get_tech_layer_min_cut_rules(layer);
+    if n58 == 0 {
+        return rules;
+    }
+    let names: Vec<String> = db.layers_with_direction().unwrap_or_default().into_iter().map(|(n, _)| n).collect();
+    let at = names.iter().position(|n| n == layer);
+    let neighbour = |d: isize| {
+        at.and_then(|i| i.checked_add_signed(d)).and_then(|j| names.get(j)).cloned()
+    };
+    for i in 0..n58 {
+        let (from_above, from_below) =
+            (db.mincutrule_is_from_above(layer, i), db.mincutrule_is_from_below(layer, i));
+        let (width, above, below) = (db.mincutrule_get_width(layer, i), from_below, from_above);
+        let classes = db.mincutrule_cut_class_cuts(layer, i);
+        if classes.is_empty() {
+            rules.push(MinCutRule { width, cuts: db.mincutrule_get_num_cuts(layer, i), above, below, cut_class: None });
+        }
+        for (class, cuts) in classes {
+            let lower = (!from_above).then(|| neighbour(-1)).flatten();
+            let upper = (!from_below).then(|| neighbour(1)).flatten();
+            for cut_layer in [lower, upper].into_iter().flatten() {
+                if via_cut_classes(db, &cut_layer).iter().any(|c| c.name == class) {
+                    rules.push(MinCutRule {
+                        width,
+                        cuts,
+                        above,
+                        below,
+                        cut_class: Some(cut_class_key(&cut_layer, &class)),
+                    });
+                }
+            }
+        }
+    }
+    rules
+}
+
 /// The cut classes a cut layer declares.
 pub(crate) fn via_cut_classes(db: &Db, cut_layer: &str) -> Vec<vyges_pdn::viagen::CutClass> {
     (0..db.layer_get_tech_layer_cut_class_rules(cut_layer).len())
@@ -1975,5 +2041,82 @@ END LIBRARY
         let name = |level| fixed_tech_via(&db, &fixed, connect, level).map(|(n, ..)| n);
         assert_eq!(name(("M1", "M2")).as_deref(), Some("VIA12"));
         assert_eq!(name(("M2", "M3")).as_deref(), Some("VIA23"));
+    }
+
+    /// Five layers; V1 declares cut class VC, V0 declares none.
+    const MIN_CUT_LEF: &str = r#"VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+PROPERTYDEFINITIONS
+  LAYER LEF58_CUTCLASS STRING ;
+  LAYER LEF58_MINIMUMCUT STRING ;
+END PROPERTYDEFINITIONS
+LAYER M0
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  PROPERTY LEF58_MINIMUMCUT "MINIMUMCUT 2 WIDTH 0.05 FROMABOVE ;" ;
+END M0
+LAYER V0
+  TYPE CUT ;
+  WIDTH 0.05 ;
+  SPACING 0.1 ;
+END V0
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  MINIMUMCUT 3 WIDTH 0.05 FROMBELOW ;
+  PROPERTY LEF58_MINIMUMCUT "MINIMUMCUT CUTCLASS VC 6 WIDTH 0.1 ;" ;
+END M1
+LAYER V1
+  TYPE CUT ;
+  WIDTH 0.05 ;
+  SPACING 0.1 ;
+  PROPERTY LEF58_CUTCLASS "CUTCLASS VC WIDTH 0.05 LENGTH 0.05 ;" ;
+END V1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  PROPERTY LEF58_MINIMUMCUT "MINIMUMCUT CUTCLASS VC 4 WIDTH 0.1 FROMBELOW ;" ;
+END M2
+END LIBRARY
+"#;
+
+    /// 🔑 `TechLayer::getMinCutRules` (upstream gtests `GetMinCutRules*`): 5.4 rules first, then
+    /// LEF58; FROMBELOW makes an `above` rule and FROMABOVE a `below` one; a classed LEF58 rule
+    /// binds the class on each adjacent cut layer that declares it, FROMBELOW looking only down.
+    #[test]
+    fn min_cut_rules_read_both_lef_versions_and_bind_classes_to_their_cut_layer() {
+        use vyges_pdn::viagen::MinCutRule;
+        let dir = std::env::temp_dir().join(format!("vyges-pdn-mincut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let lef = dir.join("min_cut.lef");
+        std::fs::write(&lef, MIN_CUT_LEF).expect("write lef");
+        let mut db = Db::new();
+        db.read_lef(&lef).expect("the LEF reads");
+        let r = |width, cuts, above, below, class: Option<&str>| MinCutRule {
+            width,
+            cuts,
+            above,
+            below,
+            cut_class: class.map(str::to_string),
+        };
+        assert_eq!(min_cut_rules(&db, "M0"), vec![r(50, 2, false, true, None)]);
+        // V0 below M1 has no class VC, V1 above it does: one classed rule, after the 5.4 one.
+        assert_eq!(
+            min_cut_rules(&db, "M1"),
+            vec![r(50, 3, true, false, None), r(100, 6, false, false, Some("V1/VC"))]
+        );
+        assert_eq!(min_cut_rules(&db, "M2"), vec![r(100, 4, true, false, Some("V1/VC"))]);
+        assert!(min_cut_rules(&db, "V1").is_empty());
     }
 }

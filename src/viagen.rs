@@ -688,6 +688,9 @@ pub struct MinCutRule {
 /// vias the technology permits.
 ///
 /// ⚠️ **No applicable rule means valid**, not invalid.
+///
+/// ⚠️ **A class compares only when BOTH sides have one** (`isCutClass`): a classless rule binds a
+/// via of any class, and a via with no class is bound by every rule.
 pub fn check_min_cuts(
     rules: &[MinCutRule],
     class: Option<&str>,
@@ -697,7 +700,12 @@ pub fn check_min_cuts(
 ) -> bool {
     let applicable: Vec<&MinCutRule> = rules
         .iter()
-        .filter(|r| r.cut_class.as_deref() == class)
+        // `isCutClass`: a rule with no class, or a via with none, always matches; two classes
+        // must be the same class.
+        .filter(|r| match (r.cut_class.as_deref(), class) {
+            (Some(rc), Some(vc)) => rc == vc,
+            _ => true,
+        })
         .filter(|r| {
             if r.below {
                 is_below
@@ -2341,6 +2349,26 @@ mod tests {
         assert!(
             !check_min_cuts(&[r], Some("VA"), 100, 1, true),
             "same class"
+        );
+    }
+
+    /// `isCutClass`: a class is compared only when the rule AND the via both carry one.
+    #[test]
+    fn a_class_compares_only_when_both_sides_have_one() {
+        let classed = MinCutRule {
+            width: 50,
+            cuts: 8,
+            above: false,
+            below: false,
+            cut_class: Some("V1/VA".into()),
+        };
+        assert!(
+            !check_min_cuts(std::slice::from_ref(&classed), None, 100, 1, true),
+            "a via with no class is bound by a classed rule"
+        );
+        assert!(
+            !check_min_cuts(&[rule(50, 8)], Some("V1/VA"), 100, 1, true),
+            "a classless rule binds a via of any class"
         );
     }
 
