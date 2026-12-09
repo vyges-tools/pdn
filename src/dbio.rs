@@ -329,20 +329,45 @@ pub(crate) fn spacing_table_rules(
         .collect()
 }
 
-/// A `-fixed_vias` name for this connect that spans exactly this level's two layers.
+#[allow(clippy::type_complexity)]
+type FixedVias = [(String, String, Vec<String>, Option<(i32, i32)>, Option<regex::Regex>)];
+
+/// Does a tech via span exactly this level (`techViaContains`): bottom and top layers match.
+fn tech_via_spans(db: &Db, name: &str, level: (&str, &str)) -> bool {
+    db.tech_via_layer(name, "bottom").unwrap_or_default() == level.0
+        && db.tech_via_layer(name, "top").unwrap_or_default() == level.1
+}
+
+/// Does one of this connect's `-fixed_vias` span exactly this level?
+///
+/// 🔑 (OpenROAD #12366) **A fixed via suppresses the other kind on ITS OWN layer pair only.**
+/// `populateGenerateRules` skips a pair when a fixed tech via spans that pair, not whenever the
+/// connect names one; the other levels of a multi-layer connect keep their generate rules.
+pub(crate) fn fixed_via_spans_level(
+    db: &Db,
+    fixed: &FixedVias,
+    connect: (&str, &str),
+    level: (&str, &str),
+) -> bool {
+    fixed
+        .iter()
+        .find(|(l, u, ..)| l == connect.0 && u == connect.1)
+        .is_some_and(|(_, _, named, ..)| named.iter().any(|n| tech_via_spans(db, n, level)))
+}
+
+/// The tech via this level takes: a `-fixed_vias` name of this connect spanning the level, else
+/// any technology via spanning it (`populateTechVias`, per layer pair).
 ///
 /// ⚠️ **The via must span the level, not the connect.** `M3 M6` names three vias, and each is
 /// valid at one level of the stack only; matching on the connect would build VIA34 at every level.
+///
+/// 🔑 (OpenROAD #12366) **The fallback is per level too.** A level that none of the named vias
+/// spans gets every tech via spanning it, exactly as a connect naming no via does; only a level a
+/// named via spans is restricted to the named ones.
 #[allow(clippy::type_complexity)]
 pub(crate) fn fixed_tech_via(
     db: &Db,
-    fixed: &[(
-        String,
-        String,
-        Vec<String>,
-        Option<(i32, i32)>,
-        Option<regex::Regex>,
-    )],
+    fixed: &FixedVias,
     connect: (&str, &str),
     level: (&str, &str),
 ) -> Option<(String, vyges_pdn::techvia::TechVia, Option<(i32, i32)>)> {
@@ -354,11 +379,11 @@ pub(crate) fn fixed_tech_via(
     // `via_dontuse` LEF is exactly that — has nothing else to offer. ⚠️ Gated on the caller
     // finding no generate rule for the level, so this never preempts a rule-built via.
     let all;
-    let names: &[String] = if named.is_empty() {
+    let names: &[String] = if named.iter().any(|n| tech_via_spans(db, n, level)) {
+        named
+    } else {
         all = db.tech_get_vias();
         &all
-    } else {
-        named
     };
     for name in names {
         // ⚠️ `Connect::filterVias` erases from the TECH VIA list as well as the generate rules,
@@ -366,9 +391,7 @@ pub(crate) fn fixed_tech_via(
         if dont_use.as_ref().is_some_and(|d| d.is_match(name)) {
             continue;
         }
-        if db.tech_via_layer(name, "bottom").unwrap_or_default() != level.0
-            || db.tech_via_layer(name, "top").unwrap_or_default() != level.1
-        {
+        if !tech_via_spans(db, name, level) {
             continue;
         }
         let boxes: Vec<(String, Rect)> = db
@@ -1869,5 +1892,88 @@ END LIBRARY
             );
             assert_eq!(got, vec![Enclosure { x: 10, y: 10 }], "above={above}");
         }
+    }
+
+    /// Three metals, a tech via per level, no generate rules.
+    const TWO_LEVEL_LEF: &str = r#"VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M1
+LAYER V1
+  TYPE CUT ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+END V1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M2
+LAYER V2
+  TYPE CUT ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+END V2
+LAYER M3
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M3
+VIA VIA12 DEFAULT
+  LAYER M1 ;
+    RECT -0.06 -0.06 0.06 0.06 ;
+  LAYER V1 ;
+    RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER M2 ;
+    RECT -0.06 -0.06 0.06 0.06 ;
+END VIA12
+VIA VIA23 DEFAULT
+  LAYER M2 ;
+    RECT -0.06 -0.06 0.06 0.06 ;
+  LAYER V2 ;
+    RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER M3 ;
+    RECT -0.06 -0.06 0.06 0.06 ;
+END VIA23
+END LIBRARY
+"#;
+
+    /// 🔑 OpenROAD #12366 (gtest `FixedViaScopesSuppressionPerLayerPair`): a via fixed on one
+    /// layer pair of a multi-layer connect governs that pair only. M1-M3 fixing VIA12 takes VIA12
+    /// on M1-M2; M2-M3 is not restricted to the named list (nothing named spans it) and falls back
+    /// to the technology's own vias for that pair, as a connect naming no via does.
+    #[test]
+    fn a_fixed_via_governs_only_the_level_it_spans() {
+        let dir = std::env::temp_dir().join(format!("vyges-pdn-fixed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let lef = dir.join("two_level.lef");
+        std::fs::write(&lef, TWO_LEVEL_LEF).expect("write lef");
+        let mut db = Db::new();
+        db.read_lef(&lef).expect("the LEF reads");
+        assert_eq!(db.tech_get_vias(), vec!["VIA12".to_string(), "VIA23".to_string()]);
+        let fixed = vec![(
+            "M1".to_string(),
+            "M3".to_string(),
+            vec!["VIA12".to_string()],
+            None,
+            None::<regex::Regex>,
+        )];
+        let connect = ("M1", "M3");
+        assert!(fixed_via_spans_level(&db, &fixed, connect, ("M1", "M2")));
+        assert!(!fixed_via_spans_level(&db, &fixed, connect, ("M2", "M3")));
+        let name = |level| fixed_tech_via(&db, &fixed, connect, level).map(|(n, ..)| n);
+        assert_eq!(name(("M1", "M2")).as_deref(), Some("VIA12"));
+        assert_eq!(name(("M2", "M3")).as_deref(), Some("VIA23"));
     }
 }

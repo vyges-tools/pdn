@@ -7339,10 +7339,9 @@ fn generate(args: &[String]) -> ExitCode {
                     }
                     eprintln!("[rule] NO RULE {lo}->{hi} (candidates {})", rules.iter().filter(|r| r.lower == lo && r.upper == hi).count());
                 }
-                let named_here = fixed
-                    .iter()
-                    .find(|(l, u, ..)| *l == v.lower && *u == v.upper)
-                    .is_some_and(|(_, _, n, _, _)| !n.is_empty());
+                // (OpenROAD #12366) a fixed tech via takes over THIS level only when it spans it;
+                // the connect's other levels keep their generate rules.
+                let named_here = fixed_via_spans_level(&db, &fixed, (&v.lower, &v.upper), (lo, hi));
                 // The generate rule spanning exactly this level, where one is declared.
                 //
                 // ⚠️ **A rule this connect asked to keep out is not a rule.** `filterVias` erases
