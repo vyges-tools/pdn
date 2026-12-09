@@ -10,7 +10,7 @@
 use crate::Direction;
 
 /// How far a layer's metal must extend past the cut, in each axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Enclosure {
     pub x: i32,
     pub y: i32,
@@ -789,6 +789,14 @@ pub struct Recheck {
     /// The lower and upper constraint's shared (merged) layer width at build time.
     pub shared: (Option<i32>, Option<i32>),
     pub split: bool,
+    /// What the enclosure half of a recheck needs (#12566): the via's two layers, its cut layer
+    /// and cut (`getCut()`), the enclosures it was BUILT with, and for a generate rule the
+    /// rule's own enclosures, which stand in for a face no cut-layer rule covers.
+    pub layers: (String, String),
+    pub cut_layer: String,
+    pub cut: (i32, i32),
+    pub built: (Enclosure, Enclosure),
+    pub rule_enclosure: Option<((i32, i32), (i32, i32))>,
 }
 
 impl Recheck {
@@ -2509,6 +2517,7 @@ mod tests {
             total_cuts: 2,
             shared: (Some(46), None),
             split: false,
+            ..Default::default()
         };
         // built on 46: the rule (50 < width) does not apply
         assert!(rc.passes((0, 0, 120, 46), true));
@@ -2516,6 +2525,15 @@ mod tests {
         assert!(!rc.passes((0, 0, 120, 66), true));
         // the same rect asked of the TOP face has no rule there
         assert!(rc.passes((0, 0, 120, 66), false));
+        // a face-neutral rule held for the TOP face only: the face asked picks the rule LIST
+        let top_only = Recheck {
+            bottom_rules: vec![],
+            top_rules: vec![MinCutRule { width: 50, cuts: 3, above: false, below: false, cut_class: None }],
+            shared: (None, None),
+            ..rc.clone()
+        };
+        assert!(top_only.passes((0, 0, 120, 66), true));
+        assert!(!top_only.passes((0, 0, 120, 66), false));
         // a narrow rect is widened by the shared width it was built against, not narrowed
         assert!(!Recheck { shared: (Some(60), None), ..rc.clone() }.passes((0, 0, 120, 30), true));
         // ... except for a split array, which has no merged shape

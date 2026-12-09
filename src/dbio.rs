@@ -61,6 +61,39 @@ pub(crate) fn followpin_width(db: &Db) -> Option<i32> {
     followpins::determine_width(&boxes)
 }
 
+/// **E8e** — `ViaGenerator::recheckConstraints(rect, bottom, check_enclosure)`: a via already
+/// built is judged again on the METAL IT ENDED UP IN — a merged polygon on one face.
+///
+/// 🔑 **Minimum cuts first** (E8c: one face, at the merged width), then — only when the stack's
+/// end via MOVED (OpenROAD #12566) — the face's BUILT enclosure against the cut layer's rules at
+/// the merged rect's width (`checkMinEnclosure(bottom, !bottom)`): a width-conditioned rule the
+/// concentric pad was too narrow to trigger can apply to the wider merged metal.
+/// ⚠️ A generate rule's own enclosure stands in only where no cut-layer rule covers the face
+/// (`default_enclosure_if_unruled`); a tech via's rules come alone.
+pub(crate) fn recheck_constraints(
+    db: &Db,
+    rc: &vyges_pdn::viagen::Recheck,
+    merged: Rect,
+    bottom: bool,
+    check_enclosure: bool,
+    dir: Direction,
+) -> bool {
+    if !rc.passes(merged, bottom) {
+        return false;
+    }
+    if !check_enclosure {
+        return true;
+    }
+    let shared = if bottom { rc.shared.0 } else { rc.shared.1 };
+    let mut rules = enclosure_candidates_with_swap(
+        db, &rc.cut_layer, rc.cut, merged, dir, !bottom, None, rc.split, shared,
+    );
+    if let Some((b, t)) = rc.rule_enclosure {
+        vyges_pdn::viagen::default_enclosure_if_unruled(&mut rules, if bottom { b } else { t });
+    }
+    vyges_pdn::viagen::enclosure_satisfies(if bottom { rc.built.0 } else { rc.built.1 }, &rules)
+}
+
 /// Every enclosure one side of a via could take.
 ///
 /// ⚠️ **The rules' enclosures AND the generate rule's**, deduplicated — a technology may declare
@@ -1954,6 +1987,55 @@ END LIBRARY
                 None,
             );
             assert_eq!(got, vec![Enclosure { x: 10, y: 10 }], "above={above}");
+        }
+    }
+
+    /// A cut layer whose only enclosure rule is width-conditioned and BELOW: 0.05 on the lower
+    /// metal once that metal is at least `WIDTH` wide.
+    fn width_enclosure_lef(min_width: &str) -> String {
+        CONDITIONAL_LEF.replace(
+            r#"  PROPERTY LEF58_ENCLOSURE "
+    ENCLOSURE 0.01 0.01 ;
+    ENCLOSURE 0.05 0.05 EXTRACUT ;
+    ENCLOSURE 0.05 0.05 REDUNDANTCUT 0.1 ;
+    ENCLOSURE 0.05 0.05 PARALLEL 0.1 WITHIN 0.1 ;
+    ENCLOSURE 0.05 0.05 CONCAVECORNERS 2 ;
+  " ;
+"#,
+            &format!("  PROPERTY LEF58_ENCLOSURE \"\n    ENCLOSURE BELOW 0.05 0.05 WIDTH {min_width} ;\n  \" ;\n"),
+        )
+    }
+
+    /// 🔑 E8e, ported from upstream TestConnect
+    /// `ParallelOffsetEndStrapsRecheckMergedSharedLayer{Upper,Lower}ViaEnclosure` (#12566): a
+    /// 110 x 50 cut built with 10 of enclosure, its end via moved so the merged pad is 110 wide.
+    /// A 0.05 rule valid from width 120 does not reach it and the via stays; valid from 100 it
+    /// does, and the via fails. Only the face the rule names is judged, and only when asked to.
+    #[test]
+    fn a_moved_via_is_rechecked_against_width_enclosure_rules_on_the_merged_metal() {
+        let merged = (0, 1000, 5000, 1110);
+        let rc = vyges_pdn::viagen::Recheck {
+            layers: ("M1".into(), "M2".into()),
+            cut_layer: "V1".into(),
+            cut: (110, 50),
+            built: (Enclosure { x: 10, y: 10 }, Enclosure { x: 10, y: 10 }),
+            rule_enclosure: Some(((10, 10), (10, 10))),
+            total_cuts: 1,
+            ..Default::default()
+        };
+        for (min_width, holds) in [("0.12", true), ("0.10", false)] {
+            let dir = std::env::temp_dir().join(format!("vyges-pdn-e8e-{}-{min_width}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            let lef = dir.join("width-enclosure.lef");
+            std::fs::write(&lef, width_enclosure_lef(min_width)).expect("write lef");
+            let mut db = Db::new();
+            db.read_lef(&lef).expect("the LEF reads");
+            let h = Direction::Horizontal;
+            assert_eq!(recheck_constraints(&db, &rc, merged, true, true, h), holds, "WIDTH {min_width}");
+            // the rule names the BELOW face; the top face is not judged by it
+            assert!(recheck_constraints(&db, &rc, merged, false, true, h), "WIDTH {min_width} top");
+            // without the enclosure half (no end via moved) only the minimum-cut half runs
+            assert!(recheck_constraints(&db, &rc, merged, true, false, h), "WIDTH {min_width} no-enc");
         }
     }
 

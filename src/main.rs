@@ -7119,6 +7119,14 @@ fn generate(args: &[String]) -> ExitCode {
             loop {
             let mut merged_widths: Vec<Option<i32>> = vec![None; stack.len()];
             let mut previous_top: Option<(String, Vec<Rect>, bool)> = None;
+            // #12566: whether the level below moved its end via, and its generator's recheck.
+            let mut prev_aligned = false;
+            let mut prev_recheck: Option<vyges_pdn::viagen::Recheck> = None;
+            // `ViaGenerator::recheckConstraints` (E8c / #12566), see `dbio::recheck_constraints`.
+            let recheck_ok = |db: &Db, rc: &vyges_pdn::viagen::Recheck, merged: Rect, bottom: bool, enclosure: bool| {
+                let layer = if bottom { &rc.layers.0 } else { &rc.layers.1 };
+                recheck_constraints(db, rc, merged, bottom, enclosure, dir_of(layer))
+            };
             let mut stack_failed = false;
             // Where a via of the stack failed its recheck (PDN-0227): the level's placement point.
             let mut recheck_failed: Option<(i32, i32)> = None;
@@ -7173,6 +7181,31 @@ fn generate(args: &[String]) -> ExitCode {
                 // ⚠️ **Only a STACK snaps.** A single-level connect goes through
                 // `makeSingleLayerVia`, and `DbGenerateVia::generate` takes the `ongrid` set and
                 // ignores it — the snapping lives in the stacked via, not in the via.
+                // ── #12566: a TAPERED stack between PARALLEL straps re-centres its END vias ─────
+                // `DbGenerateStackedVia::generate` moves the bottom via onto the lower strap's
+                // centre line and the top via onto the upper one's (V15b), before the level is
+                // snapped — only for a stack of two vias or more whose end LAYERS share a
+                // direction, and only where `Connect::makeVia` found it tapered (V15a).
+                // ⚠️ Placement only: a measuring pass sizes the stack concentric, as
+                // `updateSharedLayerWidths` does.
+                let curr_aligned_at = (stack.len() > 2
+                    && !measuring
+                    && (level == 0 || level + 2 == stack.len())
+                    && dir_of(&stack[0]) == dir_of(&stack[stack.len() - 1])
+                    && vyges_pdn::vias::is_complex_stacked(lower_rect, upper_rect, &raw_min_widths))
+                    .then(|| {
+                        vyges_pdn::vias::align_parallel_end_via(
+                            dir_of(&stack[0]),
+                            lower_rect,
+                            upper_rect,
+                            level == 0,
+                            grid_mfg,
+                            place_at,
+                        )
+                    })
+                    .flatten();
+                let curr_aligned = curr_aligned_at.is_some();
+                let place_at = curr_aligned_at.unwrap_or(place_at);
                 let place_at = if stack.len() > 2 {
                     let grid_of = |layer: &str| {
                         ongrid
@@ -8491,6 +8524,16 @@ fn generate(args: &[String]) -> ExitCode {
                             } * g.cut_centres.len() as i32,
                             shared: (shared_widths[level], shared_widths[level + 1]),
                             split: split.is_some(),
+                            layers: (lo.to_string(), hi.to_string()),
+                            cut_layer: g.cut_layer.clone(),
+                            cut,
+                            built: (
+                                vyges_pdn::viagen::Enclosure { x: bot.0, y: bot.1 },
+                                vyges_pdn::viagen::Enclosure { x: top.0, y: top.1 },
+                            ),
+                            // `TechViaGenerator::getMinimumEnclosures(.., rules_only)` returns
+                            // the cut layer's rules alone.
+                            rule_enclosure: None,
                         },
                     });
                 }
@@ -8525,6 +8568,14 @@ fn generate(args: &[String]) -> ExitCode {
                         },
                         shared: (shared_widths[level], shared_widths[level + 1]),
                         split: split.is_some(),
+                        layers: (lo.to_string(), hi.to_string()),
+                        cut_layer: cut_layer.to_string(),
+                        cut: best.cut,
+                        built: (
+                            vyges_pdn::viagen::Enclosure { x: best.bot_enc.0, y: best.bot_enc.1 },
+                            vyges_pdn::viagen::Enclosure { x: best.top_enc.0, y: best.top_enc.1 },
+                        ),
+                        rule_enclosure: best.rule.map(|r| (r.bottom_enclosure, r.top_enclosure)),
                     },
                 })
                 }};
@@ -8687,6 +8738,15 @@ fn generate(args: &[String]) -> ExitCode {
                     let needs_patch = split.is_none() && is_array;
                     if let Some((shared, prev_tops, prev_array)) = previous_top.take() {
                         if shared == lo && prev_tops.len() == spots.len() {
+                            // #12566 (V15c): a moved end via must still meet the pad below it.
+                            let moved = prev_aligned || curr_aligned;
+                            let bots_all: Vec<Rect> = spots.iter().map(|s| metal_at(*s, bot)).collect();
+                            if !measuring
+                                && moved
+                                && !vyges_pdn::vias::pads_overlap(&prev_tops, &bots_all, prev_array || needs_patch)
+                            {
+                                recheck_failed.get_or_insert(place_at);
+                            }
                             for (k, spot) in spots.iter().enumerate() {
                                 let patches = vyges_pdn::viagen::intermediate_patches(
                                     &[prev_tops[k]],
@@ -8698,14 +8758,20 @@ fn generate(args: &[String]) -> ExitCode {
                                 );
                                 // E8c/E8d — see the same recheck on the generate path below.
                                 if !measuring
-                                    && !patches.is_empty()
+                                    && (!patches.is_empty() || moved)
                                     && vyges_pdn::viagen::merged_layer_rects(
                                         &[prev_tops[k]],
                                         &[metal_at(*spot, bot)],
                                         &patches,
                                     )
                                     .iter()
-                                    .any(|r| !recheck.passes(*r, true))
+                                    .any(|r| {
+                                        !recheck_ok(&db, &recheck, *r, true, moved)
+                                            || moved
+                                                && prev_recheck
+                                                    .as_ref()
+                                                    .is_some_and(|p| !recheck_ok(&db, p, *r, false, true))
+                                    })
                                 {
                                     recheck_failed.get_or_insert(place_at);
                                 }
@@ -8728,6 +8794,8 @@ fn generate(args: &[String]) -> ExitCode {
                         spots.iter().map(|s| metal_at(*s, top)).collect(),
                         needs_patch,
                     ));
+                    prev_aligned = curr_aligned;
+                    prev_recheck = Some(recheck);
                     continue;
                     }
                     BuiltLevel::Gen { rule, cut, pitch, area_rel, rows, columns, array, bot_enc, top_enc, recheck } => {
@@ -8913,11 +8981,27 @@ fn generate(args: &[String]) -> ExitCode {
                             // failure destroys every box the stack has placed so far and the
                             // crossing is a failed via (PDN-0227, `FailedViaReason::kRecheck`).
                             // ⚠️ Placement time only — a measuring pass builds no stack.
+                            // #12566 (V15c): once an end via moved, the two pads must still
+                            // overlap, and the merged metal is rechecked even without a patch —
+                            // with the enclosure, and on the level below's top face too.
+                            let moved = prev_aligned || curr_aligned;
                             if !measuring
-                                && !patches.is_empty()
+                                && moved
+                                && !vyges_pdn::vias::pads_overlap(&prev_tops, &bots, prev_array || needs_patch)
+                            {
+                                recheck_failed.get_or_insert(place_at);
+                            }
+                            if !measuring
+                                && (!patches.is_empty() || moved)
                                 && vyges_pdn::viagen::merged_layer_rects(&prev_tops, &bots, &patches)
                                     .iter()
-                                    .any(|r| !recheck.passes(*r, true))
+                                    .any(|r| {
+                                        !recheck_ok(&db, &recheck, *r, true, moved)
+                                            || moved
+                                                && prev_recheck
+                                                    .as_ref()
+                                                    .is_some_and(|p| !recheck_ok(&db, p, *r, false, true))
+                                    })
                             {
                                 // ⚠️ Not a `break`: the levels above must still be BUILT, so the
                                 // stack is cached whole. What they place is cut back below.
@@ -8938,6 +9022,8 @@ fn generate(args: &[String]) -> ExitCode {
                     }
                 }
                 previous_top = Some((hi.to_string(), tops, needs_patch));
+                prev_aligned = curr_aligned;
+                prev_recheck = Some(recheck);
             }
 
             // 🔑 **A failed recheck rips the WHOLE stack, and only this crossing's.** The stack

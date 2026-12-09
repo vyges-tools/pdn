@@ -166,8 +166,7 @@ pub fn stack_rects_tapered(
     manufacturing_grid: i32,
 ) -> Vec<Rect> {
     let mid = intersect(lower, upper);
-    let narrow = (mid.2 - mid.0).min(mid.3 - mid.1);
-    let complex = raw_min_widths.iter().any(|w| *w > narrow);
+    let complex = is_complex_stacked(lower, upper, raw_min_widths);
     let mut out = Vec::with_capacity(min_widths.len() + 2);
     out.push(lower);
     for (i, _) in min_widths.iter().enumerate() {
@@ -179,6 +178,79 @@ pub fn stack_rects_tapered(
     }
     out.push(upper);
     out
+}
+
+/// **V15a** — `Connect::isComplexStackedVia`: the stack TAPERS where any intermediate layer's raw
+/// minimum width exceeds the narrow side of the two ends' intersection. A single-level connect
+/// (no intermediate layer) never does.
+pub fn is_complex_stacked(lower: Rect, upper: Rect, raw_min_widths: &[i32]) -> bool {
+    let mid = intersect(lower, upper);
+    let narrow = (mid.2 - mid.0).min(mid.3 - mid.1);
+    raw_min_widths.iter().any(|w| *w > narrow)
+}
+
+/// **V15b** — `alignParallelEndVia` (OpenROAD #12566): where a tapered stack joins two PARALLEL
+/// straps, its bottom via is centred on the lower strap and its top via on the upper one.
+///
+/// 🔑 **Only when both straps run along the end layers' common direction.** For a horizontal
+/// end direction both rects must be wider than tall, and the via moves in y to its own strap's
+/// centre line (odb's integer `yCenter`); vertical likewise in x. A strap across that direction
+/// leaves the via where it is.
+///
+/// ⚠️ **Clamped to the two straps' overlap**, so a via never leaves the band both straps cover,
+/// and **only onto the manufacturing grid** — an off-grid centre line keeps the original point.
+/// `None` when nothing moved (including a move to the point it already had); the two rects must
+/// at least touch.
+pub fn align_parallel_end_via(
+    end_direction: crate::Direction,
+    lower: Rect,
+    upper: Rect,
+    is_bottom: bool,
+    manufacturing_grid: i32,
+    at: (i32, i32),
+) -> Option<(i32, i32)> {
+    if !intersects(lower, upper) {
+        return None;
+    }
+    let overlap = intersect(lower, upper);
+    let target = if is_bottom { lower } else { upper };
+    let wide = |r: Rect| r.2 - r.0 > r.3 - r.1;
+    let tall = |r: Rect| r.3 - r.1 > r.2 - r.0;
+    let on_grid = |v: i32| manufacturing_grid <= 1 || v % manufacturing_grid == 0;
+    match end_direction {
+        crate::Direction::Horizontal if wide(lower) && wide(upper) => {
+            let cy = ((target.1 + target.3) / 2).clamp(overlap.1, overlap.3);
+            (cy != at.1 && on_grid(cy)).then_some((at.0, cy))
+        }
+        crate::Direction::Vertical if tall(lower) && tall(upper) => {
+            let cx = ((target.0 + target.2) / 2).clamp(overlap.0, overlap.2);
+            (cx != at.0 && on_grid(cx)).then_some((cx, at.1))
+        }
+        _ => None,
+    }
+}
+
+/// **V15c** — `pads_overlap` (OpenROAD #12566): after an end via moved, do the two pads a stack
+/// leaves on a shared layer still connect?
+///
+/// 🔑 **Interior overlap, not touch** (`Rect::overlaps`): pads meeting edge to edge are an open.
+/// Where either via needs a patch, the two sides' bounding boxes must overlap; otherwise every
+/// pad on each side must overlap some pad on the other. Either side empty is no connection.
+pub fn pads_overlap(previous_top: &[Rect], current_bottom: &[Rect], requires_patch: bool) -> bool {
+    if previous_top.is_empty() || current_bottom.is_empty() {
+        return false;
+    }
+    if requires_patch {
+        let bbox = |rs: &[Rect]| {
+            rs.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+        };
+        return match (bbox(previous_top), bbox(current_bottom)) {
+            (Some(a), Some(b)) => overlaps(a, b),
+            _ => false,
+        };
+    }
+    previous_top.iter().all(|t| current_bottom.iter().any(|b| overlaps(*t, *b)))
+        && current_bottom.iter().all(|b| previous_top.iter().any(|t| overlaps(*b, *t)))
 }
 
 /// **V16** — one rect grown to a minimum width on both axes, as `adjust_rect` does.
@@ -880,6 +952,87 @@ pub fn techvia_snap_sources(upper_is_vertical: bool) -> (bool, bool) {
 #[allow(non_snake_case)]
 mod tests {
     use super::*;
+    use crate::Direction;
+
+    // Ported from upstream TestPDNVia (OpenROAD #12566): the placement each asserts.
+
+    /// `ParallelOffsetEndStrapsCenterEachEndViaOnItsOwnStrap`: horizontal straps centred at 500
+    /// and 520, stack point (500, 510): bottom via to y 500, top via to y 520.
+    #[test]
+    fn parallel_offset_end_straps_center_each_end_via_on_its_own_strap() {
+        let (lo, up) = ((0, 465, 1000, 535), (0, 485, 1000, 555));
+        assert_eq!(align_parallel_end_via(Direction::Horizontal, lo, up, true, 1, (500, 510)), Some((500, 500)));
+        assert_eq!(align_parallel_end_via(Direction::Horizontal, lo, up, false, 1, (500, 510)), Some((500, 520)));
+    }
+
+    /// `VerticalParallelOffsetEndStrapsCenterEachEndViaOnItsOwnStrap`: the same in x.
+    #[test]
+    fn vertical_parallel_offset_end_straps_center_each_end_via_on_its_own_strap() {
+        let (lo, up) = ((465, 0, 535, 1000), (485, 0, 555, 1000));
+        assert_eq!(align_parallel_end_via(Direction::Vertical, lo, up, true, 1, (510, 500)), Some((500, 500)));
+        assert_eq!(align_parallel_end_via(Direction::Vertical, lo, up, false, 1, (510, 500)), Some((520, 500)));
+    }
+
+    /// `PerpendicularEndShapeKeepsEndViasInsideIntersection`: a vertical upper shape on
+    /// horizontal end layers moves neither via.
+    #[test]
+    fn perpendicular_end_shape_keeps_end_vias_inside_intersection() {
+        let (lo, up) = ((0, 465, 1000, 535), (465, 0, 535, 2000));
+        for bottom in [true, false] {
+            assert_eq!(align_parallel_end_via(Direction::Horizontal, lo, up, bottom, 1, (500, 500)), None);
+        }
+    }
+
+    /// `ParallelOffsetEndStrapOffGridKeepsOriginalCenter`: grid 10, lower centre 505 is off it
+    /// and stays at 510; upper centre 520 is on it and moves.
+    #[test]
+    fn parallel_offset_end_strap_off_grid_keeps_original_center() {
+        let (lo, up) = ((0, 470, 1000, 540), (0, 485, 1000, 555));
+        assert_eq!(align_parallel_end_via(Direction::Horizontal, lo, up, true, 10, (500, 510)), None);
+        assert_eq!(align_parallel_end_via(Direction::Horizontal, lo, up, false, 10, (500, 510)), Some((500, 520)));
+    }
+
+    // Ported from upstream TestPDNConnect (OpenROAD #12566).
+
+    /// `ParallelOffsetEndStrapsOnlyMoveViasWhenTapered`: M2 minimum width 100. An overlap 100
+    /// tall is not tapered (vias stay concentric at 1090); one 40 tall is, and the end vias land
+    /// at 1060 and 1100 — their straps' centres clamped to the overlap.
+    #[test]
+    fn parallel_offset_end_straps_only_move_vias_when_tapered() {
+        let (lo, up) = ((0, 1000, 5000, 1140), (0, 1040, 5000, 1180));
+        assert!(!is_complex_stacked(lo, up, &[100]));
+        let (lo, up) = ((0, 1000, 5000, 1100), (0, 1060, 5000, 1160));
+        assert!(is_complex_stacked(lo, up, &[100]));
+        let at = (2500, 1080);
+        assert_eq!(align_parallel_end_via(Direction::Horizontal, lo, up, true, 1, at), Some((2500, 1060)));
+        assert_eq!(align_parallel_end_via(Direction::Horizontal, lo, up, false, 1, at), Some((2500, 1100)));
+    }
+
+    /// `ParallelOffsetEndStrapsRipUpWhenSharedLayerPadsDoNotOverlap`: M1 pad y 1065..1135; the
+    /// M3 via's pad lands 30, 10 or 0 above it — a gap, or edge-only touch — and every one is an
+    /// open. One unit of interior overlap connects.
+    #[test]
+    fn parallel_offset_end_straps_rip_up_when_shared_layer_pads_do_not_overlap() {
+        let below = [(0, 1065, 100, 1135)];
+        for gap in [30, 10, 0] {
+            let above = [(0, 1135 + gap, 100, 1205 + gap)];
+            assert!(!pads_overlap(&below, &above, false), "gap {gap}");
+            assert!(!pads_overlap(&below, &above, true), "gap {gap}, patched");
+        }
+        assert!(pads_overlap(&below, &[(0, 1134, 100, 1204)], false));
+        assert!(!pads_overlap(&[], &below, false));
+    }
+
+    /// Without a patch EVERY pad must meet one on the other side; with a patch only the two
+    /// bounding boxes are compared.
+    #[test]
+    fn unpatched_pads_must_each_meet_the_other_side() {
+        let below = [(0, 0, 10, 10), (40, 0, 50, 10)];
+        let above = [(5, 5, 15, 15)];
+        assert!(!pads_overlap(&below, &above, false));
+        assert!(pads_overlap(&below, &above, true));
+    }
+
 
     #[test]
     fn a_tech_via_and_a_stack_choose_snap_layers_by_different_layers() {
