@@ -5422,6 +5422,39 @@ fn generate(args: &[String]) -> ExitCode {
                 }
             }
         }
+        // The die edges this grid's shapes touch, taken before `repairVias` can move them.
+        //
+        // ⛔ **For EVERY grid, connects or not** (`GridComponent::addShape` records a shape's bterm
+        // connections as it is added). Gated on `--connect`, a core grid whose straps reach the die
+        // published no pin; its terminal was created and then taken back, so the DEF lost
+        // `( PIN vdd )` and the PINS section (`macros_backside_pin_front_obs`).
+        for (net, layer, rect, shape) in &emitted[grid_shapes_from..] {
+            if *shape == "SWITCH" {
+                continue;
+            }
+            let mw = db.layer_get_min_width(layer) as i32;
+            // 🔑 A face on the WALL of a notch is a die edge too (`isOnInteriorWall`, upstream
+            // `a718d1cd60`); the pin is measured from the shape's own face, which on the
+            // bounding box is the die's.
+            let wall = |n: (i32, i32)| vyges_pdn::region::is_on_interior_wall(&die_rects, *rect, n);
+            if rect.0 == die.0 || wall((-1, 0)) {
+                edge_connections.push((net.clone(), layer.clone(), true,
+                    (rect.0, rect.1, (rect.0 + mw).min(rect.2), rect.3)));
+            }
+            if rect.2 == die.2 || wall((1, 0)) {
+                edge_connections.push((net.clone(), layer.clone(), true,
+                    ((rect.2 - mw).max(rect.0), rect.1, rect.2, rect.3)));
+            }
+            if rect.1 == die.1 || wall((0, -1)) {
+                edge_connections.push((net.clone(), layer.clone(), false,
+                    (rect.0, rect.1, rect.2, (rect.1 + mw).min(rect.3))));
+            }
+            if rect.3 == die.3 || wall((0, 1)) {
+                edge_connections.push((net.clone(), layer.clone(), false,
+                    (rect.0, (rect.3 - mw).max(rect.1), rect.2, rect.3)));
+            }
+        }
+
         // Runs whenever a connection is declared. `--report-vias` additionally prints the locations.
         if opts.one("connect").is_some() {
             let via_shapes: Vec<vyges_pdn::vias::Shape> = emitted
@@ -5687,34 +5720,6 @@ fn generate(args: &[String]) -> ExitCode {
             //
             // ⚠️ **Once, not until nothing changes.** The reference tests the return value and rebuilds
             // a single time; looping would keep growing shapes past what it produces.
-            // The die edges this grid's shapes touch, taken before `repairVias` can move them.
-            for (net, layer, rect, shape) in &emitted[grid_shapes_from..] {
-                if *shape == "SWITCH" {
-                    continue;
-                }
-                let mw = db.layer_get_min_width(layer) as i32;
-                // 🔑 A face on the WALL of a notch is a die edge too (`isOnInteriorWall`, upstream
-                // `a718d1cd60`); the pin is measured from the shape's own face, which on the
-                // bounding box is the die's.
-                let wall = |n: (i32, i32)| vyges_pdn::region::is_on_interior_wall(&die_rects, *rect, n);
-                if rect.0 == die.0 || wall((-1, 0)) {
-                    edge_connections.push((net.clone(), layer.clone(), true,
-                        (rect.0, rect.1, (rect.0 + mw).min(rect.2), rect.3)));
-                }
-                if rect.2 == die.2 || wall((1, 0)) {
-                    edge_connections.push((net.clone(), layer.clone(), true,
-                        ((rect.2 - mw).max(rect.0), rect.1, rect.2, rect.3)));
-                }
-                if rect.1 == die.1 || wall((0, -1)) {
-                    edge_connections.push((net.clone(), layer.clone(), false,
-                        (rect.0, rect.1, rect.2, (rect.1 + mw).min(rect.3))));
-                }
-                if rect.3 == die.3 || wall((0, 1)) {
-                    edge_connections.push((net.clone(), layer.clone(), false,
-                        (rect.0, (rect.3 - mw).max(rect.1), rect.2, rect.3)));
-                }
-            }
-
             let (placed, dropped) = if repair_vias(
                 &db,
                 &mut emitted,
