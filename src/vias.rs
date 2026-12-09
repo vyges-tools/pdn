@@ -1557,7 +1557,7 @@ mod tests {
         let mut rng = Lcg(0x0E1A);
         for round in 0..40 {
             let n = 50 + (round * 37) % 600;
-            let span = 200 + (round as i32 * 53) % 3_000;
+            let span = 200 + (round * 53) % 3_000;
             let mut vias = Vec::new();
             for k in 0..n {
                 let (lower, upper) = if k % 3 == 0 { ("m4", "m5") } else { ("m1", "m2") };
@@ -1582,7 +1582,7 @@ mod tests {
                 vias.iter().zip(&want).filter(|(_, f)| !**f).map(|(v, _)| v.area).collect();
             assert_eq!(kept_areas, want_kept, "round {round}: kept differs from the scan");
             assert_eq!(dropped.len(), want.iter().filter(|f| **f).count(), "round {round}");
-            assert!(dropped.len() > 0 && !kept.is_empty(), "round {round}: a vacuous case");
+            assert!(!dropped.is_empty() && !kept.is_empty(), "round {round}: a vacuous case");
         }
     }
 

@@ -2051,6 +2051,10 @@ fn surviving_pieces(
 /// ⚠️ The shape is found FIRST over every grid's shapes and only then tested for ownership: the
 /// via's end is the shape that contains it, and a foreign one is not a reason to go looking for
 /// one of ours instead.
+///
+/// ℹ️ The live path asks [`repairable_shape_among`] over an index's candidates; this whole-list
+/// form is the reference its tests pin it against, so it is built for tests only.
+#[cfg(test)]
 fn repairable_shape(
     emitted: &[(String, String, Rect, &'static str)],
     net: &str,
