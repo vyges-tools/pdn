@@ -19,6 +19,17 @@ pub struct Shape {
     pub rect: Rect,
 }
 
+/// `Connect::Connect`'s pair order: `layer0_` is the layer with the LOWER routing level, whichever
+/// way round `add_pdn_connect -layers` named them; the stack, its intermediate layers and the
+/// generate rules it can use are all read from that order.
+///
+/// ⚠️ Backside layers are declared outermost-first, so `-layers {B1 B2}` names the UPPER layer
+/// first; taken as given, no `VIARULE GENERATE` (whose lower layer is B2) matched and every via
+/// of the connect was left unbuilt.
+pub fn connect_in_level_order<'a>(a: &'a str, level_a: i32, b: &'a str, level_b: i32) -> (&'a str, &'a str) {
+    if level_a > level_b { (b, a) } else { (a, b) }
+}
+
 /// A declared connection between two layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connect {
@@ -953,6 +964,15 @@ pub fn techvia_snap_sources(upper_is_vertical: bool) -> (bool, bool) {
 mod tests {
     use super::*;
     use crate::Direction;
+
+    /// Upstream rule (`Connect::Connect`): the pair is swapped when the first layer has the higher
+    /// routing level, so `B1 B2` on a backside stack (B2 level 1, B1 level 2) connects B2 → B1.
+    #[test]
+    fn a_connect_is_ordered_by_routing_level() {
+        assert_eq!(connect_in_level_order("B1", 2, "B2", 1), ("B2", "B1"));
+        assert_eq!(connect_in_level_order("M1", 1, "M2", 2), ("M1", "M2"));
+        assert_eq!(connect_in_level_order("M2", 2, "M1", 1), ("M1", "M2"));
+    }
 
     // Ported from upstream TestPDNVia (OpenROAD #12566): the placement each asserts.
 

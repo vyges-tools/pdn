@@ -5555,7 +5555,8 @@ fn generate(args: &[String]) -> ExitCode {
                         .filter(|v| !v.is_empty())
                         .map(str::to_string)
                         .collect();
-                    let (l, u) = pair.split_once(',')?;
+                    let (a, b) = pair.split_once(',')?;
+                    let (l, u) = vyges_pdn::vias::connect_in_level_order(a, routing_level(&db, a), b, routing_level(&db, b));
                     Some((
                         l.to_string(),
                         u.to_string(),
