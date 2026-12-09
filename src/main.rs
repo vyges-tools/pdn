@@ -812,11 +812,26 @@ fn grid_nets(db: &Db, o: &Opts, g: &GridSpec, build_nets: &[String]) -> Vec<Stri
     build_nets.to_vec()
 }
 
+/// Whether an obstruction on layer number `obs_idx` lies OUTSIDE a pin whose top layer is `top_idx`,
+/// on the side the grid reaches the pin from (OpenROAD #12642).
+///
+/// Upstream rule: a front-side pin is reached from above — any higher layer number (backside layers
+/// included, as before). A BACKSIDE pin is reached from the backside layers further from the
+/// substrate; those are declared outermost-first and so have LOWER numbers, and front-side layers
+/// (all numbered higher, across the substrate) never block it.
+fn obstruction_outside_pin(top_backside: bool, top_idx: i64, obs_backside: bool, obs_idx: i64) -> bool {
+    if top_backside {
+        obs_backside && obs_idx < top_idx
+    } else {
+        obs_idx > top_idx
+    }
+}
+
 /// The tail of `InstanceGrid::checkSetup`: a supply pin the macro's own obstructions bury.
 ///
 /// Rules: per terminal on one of the grid's nets, in terminal order — its pin shapes on its TOP
-/// layer (highest routing level, distinct boxes); every routing-layer obstruction ABOVE that layer
-/// (by number) that touches a pin box (inclusive) adds their overlap to that box. A box overlapped
+/// layer (highest routing level, distinct boxes); every routing-layer obstruction OUTSIDE that
+/// layer ([`obstruction_outside_pin`]) that touches a pin box (inclusive) adds their overlap to that box. A box overlapped
 /// by at least its own area is fully blocked: PDN-0006. Otherwise a warning, PDN-0007, with the
 /// overlap as a share of the touched boxes' area. The layers are named in layer order.
 fn check_pin_blockage(db: &Db, o: &Opts, g: &GridSpec, build_nets: &[String]) -> Option<validate::Diag> {
@@ -846,11 +861,13 @@ fn check_pin_blockage(db: &Db, o: &Opts, g: &GridSpec, build_nets: &[String]) ->
         }
         let Some(top) = top else { continue };
         let top_idx = i64::from(db.layer_get_number(&top));
+        let top_backside = db.layer_is_backside(&top);
         let mut overlap_area: std::collections::BTreeMap<Rect, i64> = std::collections::BTreeMap::new();
         let mut layers: Vec<i64> = Vec::new();
         for &(l, x0, y0, x1, y1) in &obstructions {
             let layer = db.layer_name_by_number(l);
-            if db.layer_get_type(&layer).ok().as_deref() != Some("ROUTING") || l <= top_idx {
+            if db.layer_get_type(&layer).ok().as_deref() != Some("ROUTING")
+                || !obstruction_outside_pin(top_backside, top_idx, db.layer_is_backside(&layer), l) {
                 continue;
             }
             for pin in &boxes {
@@ -912,6 +929,37 @@ fn core_domain_net(
             let line = vyges_pdn::report::domain_net(want == "POWER", &n, nets::CORE_DOMAIN);
             Ok((n, Some(line)))
         }
+    }
+}
+
+#[cfg(test)]
+mod pin_blockage_side_tests {
+    use super::obstruction_outside_pin;
+
+    // Upstream rule (OpenROAD #12642, `InstanceGrid::checkSetup`), on its own test stack, numbered
+    // as read: B2 1, BV1 2, B1 3 (backside, outermost first), M1 4, V1 5, M2 6.
+    const B2: i64 = 1;
+    const B1: i64 = 3;
+    const M1: i64 = 4;
+    const M2: i64 = 6;
+
+    /// A backside pin (on B1) is blocked only by backside layers further out (B2); front-side
+    /// obstructions over the macro (M1, M2) no longer count — `macros_backside_pin_front_obs`
+    /// connects, `macros_backside_pin_blocked` names B2 in PDN-0006.
+    #[test]
+    fn a_backside_pin_is_blocked_only_from_the_backside() {
+        assert!(obstruction_outside_pin(true, B1, true, B2));
+        assert!(!obstruction_outside_pin(true, B1, false, M1), "front side: was counted before #12642");
+        assert!(!obstruction_outside_pin(true, B1, false, M2));
+        assert!(!obstruction_outside_pin(true, B1, true, B1), "its own layer");
+    }
+
+    /// A front-side pin is unchanged: any higher layer number, nothing at or below.
+    #[test]
+    fn a_front_side_pin_is_blocked_from_above_as_before() {
+        assert!(obstruction_outside_pin(false, M1, false, M2));
+        assert!(!obstruction_outside_pin(false, M1, false, M1));
+        assert!(!obstruction_outside_pin(false, M1, true, B2));
     }
 }
 
